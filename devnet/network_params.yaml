@@ -1,0 +1,34 @@
+# Kurtosis ethereum-package devnet for differential testing.
+#
+# A lean, *heterogeneous* 2-pair network — the whole point is that the two
+# execution clients are different implementations, so any disagreement between
+# them is the signal we hunt. Sized to fit a 16 GB laptop (Colima given 6 cpu /
+# 10 GB). Add a third pair (e.g. nethermind+teku) if you have RAM to spare.
+#
+# Boot:   kurtosis run --enclave dissensus github.com/ethpandaops/ethereum-package --args-file devnet/network_params.yaml
+# Inspect: kurtosis enclave inspect dissensus
+# Ports:   ./scripts/ports.sh dissensus       # -> export DISSENSUS_CLIENTS=...
+# Teardown: kurtosis enclave rm -f dissensus
+#
+# The full, current schema lives in the ethereum-package README — verify field
+# names there if a key is rejected; the package evolves.
+
+# Three heterogeneous execution clients. With 3 ELs a divergence has a majority
+# to break the tie — the minority client is the suspect (with only 2 you can't
+# tell which is wrong). nethermind is paired with the lightweight nimbus CL to
+# keep the third pair inside a 16 GB laptop's budget.
+participants:
+  - el_type: geth
+    cl_type: lighthouse
+    count: 1
+  - el_type: reth
+    cl_type: teku
+    count: 1
+  - el_type: nethermind
+    cl_type: nimbus
+    count: 1
+
+# Generate transaction load so the chain has non-trivial state to diff against.
+# (ethpandaops renamed the old `tx_spammer` to `spamoor`.)
+additional_services:
+  - spamoor
