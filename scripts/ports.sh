@@ -26,14 +26,18 @@ if [ -z "$services" ]; then
 fi
 
 pairs=""
+engine=""
 while read -r svc; do
   [ -z "$svc" ] && continue
   # `kurtosis port print` returns a full URL for the named port.
   url=$(kurtosis port print "$ENCLAVE" "$svc" rpc 2>/dev/null || true)
-  [ -z "$url" ] && continue
+  eurl=$(kurtosis port print "$ENCLAVE" "$svc" engine-rpc 2>/dev/null || true)
   # el-1-geth-lighthouse -> geth
   name=$(printf '%s' "$svc" | sed -E 's/^el-[0-9]+-([a-z]+)-.*/\1/')
-  pairs="${pairs}${pairs:+,}${name}=${url}"
+  # kurtosis may return a bare host:port for `rpc` (no scheme) — ensure http://
+  [ -n "$url" ] && pairs="${pairs}${pairs:+,}${name}=http://${url#http://}"
+  # engine-rpc has no URL scheme from kurtosis (raw host:port) — prefix http://
+  [ -n "$eurl" ] && engine="${engine}${engine:+,}${name}=http://${eurl#http://}"
 done <<< "$services"
 
 if [ -z "$pairs" ]; then
@@ -42,3 +46,12 @@ if [ -z "$pairs" ]; then
 fi
 
 echo "export DISSENSUS_CLIENTS=\"$pairs\""
+[ -n "$engine" ] && echo "export DISSENSUS_ENGINE_CLIENTS=\"$engine\""
+
+# The shared JWT secret (for the Engine API), downloaded from the enclave.
+jwt_tmp=$(mktemp -d)
+if kurtosis files download "$ENCLAVE" jwt_file "$jwt_tmp" >/dev/null 2>&1; then
+  secret=$(cat "$jwt_tmp"/* 2>/dev/null | tr -d '[:space:]')
+  [ -n "$secret" ] && echo "export DISSENSUS_JWT_SECRET=\"$secret\""
+fi
+rm -rf "$jwt_tmp"

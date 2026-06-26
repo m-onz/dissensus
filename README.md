@@ -28,6 +28,9 @@ Dissensus.Application          ─ OTP supervision tree
 ├── Dissensus.Fleet            ─ DynamicSupervisor for the long-running fuzz fleet
 │   └── Dissensus.Worker (×N)  ─ pick input → compare → minimize → record → enqueue mutants
 ├── Dissensus.ChainMonitor     ─ watches block hash/state-root agreement by height (chain-split detector)
+├── Dissensus.Engine           ─ JWT-auth'd Engine API client + differential newPayload compare
+│   ├── Dissensus.JWT          ─ HS256 bearer tokens for the authrpc port
+│   └── Dissensus.Payload      ─ replay real blocks as ExecutionPayloads + corrupt them
 ├── Dissensus.Oracle           ─ concurrent RPC fan-out, divergence grouping + majority vote + DoS/latency
 ├── Dissensus.Normalizer       ─ canonicalize responses, classify errors  ← the hard part
 ├── Dissensus.Generator        ─ adversarial input gen (see strategies below)
@@ -40,7 +43,7 @@ Dissensus.Application          ─ OTP supervision tree
 └── Dissensus.Client           ─ config-driven client registry
 ```
 
-### Two detection loops
+### Three detection loops
 
 1. **Input fuzzing** (`Fleet`/`Worker`) — feed crafted inputs over RPC and diff
    the responses. The worker is a real feedback loop: a divergence is *minimized*
@@ -50,6 +53,15 @@ Dissensus.Application          ─ OTP supervision tree
    `blockHash`/`stateRoot`/`receiptsRoot` every client reports for each height. A
    mismatch is a *live chain split* — the highest-severity finding, near-zero
    noise. `Dissensus.watch_chain()` starts it.
+3. **Engine-API payload differential** (`Engine`/`Payload`) — the most direct
+   consensus test. `engine_newPayload` is *how a block's validity is decided*, so
+   feeding the same `ExecutionPayload` to every client's authenticated engine port
+   and comparing the VALID/INVALID verdict tests exactly the question a chain
+   split turns on — without going through block production or public RPC. Dissensus
+   **replays** a real (valid-by-construction) block as the baseline, then
+   **mutates** payload fields and checks every client rejects identically. A
+   client that says VALID where the others say INVALID on the same payload is the
+   literal chain-split mechanism. `Dissensus.replay_payload()` / `engine_fuzz()`.
 
 ### Liveness vs. DoS (the crash signal)
 
@@ -140,8 +152,12 @@ Kurtosis maps each client's RPC to a dynamic host port. Capture them into the
 env var the app reads at boot:
 
 ```sh
-eval "$(./scripts/ports.sh dissensus)"   # sets DISSENSUS_CLIENTS=geth=...,reth=...
+eval "$(./scripts/ports.sh dissensus)"   # sets DISSENSUS_CLIENTS, DISSENSUS_ENGINE_CLIENTS, DISSENSUS_JWT_SECRET
 ```
+
+`ports.sh` also discovers each client's **engine (authrpc) port** and downloads
+the devnet's shared **JWT secret**, so the Engine-API differential
+(`replay_payload`, `engine_fuzz`) is wired up by the same one-liner.
 
 ### Run the harness
 
@@ -155,6 +171,9 @@ Dissensus.compare("eth_call", [%{"to" => "0x000000000000000000000000000000000000
 
 Dissensus.watch_chain()                 # start the chain-split monitor
 Dissensus.chain_status()                # checked / agreed / splits / last_height
+
+Dissensus.replay_payload()              # replay a real block via engine_newPayloadV4 — VALID baseline
+Dissensus.engine_fuzz(count: 50)        # corrupt payloads, check all clients reject identically
 
 Dissensus.start(6)                      # 6-worker read-only fuzz fleet (:mixed)
 Dissensus.start(3, strategy: :tx)       # transaction-validation fleet (incl. blob + malleable)

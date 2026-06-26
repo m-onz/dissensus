@@ -60,7 +60,7 @@ defmodule Dissensus.Normalizer do
     end
   end
 
-  def normalize(method, {:ok, result}, _opts), do: {:ok, result |> drop_fields(method) |> canonicalize()}
+  def normalize(method, {:ok, result}, _opts), do: {:ok, normalize_ok(method, result)}
 
   def normalize(method, {:rpc_error, error}, opts),
     do: {:error, error_class(method, error, Keyword.get(opts, :mode, :semantic))}
@@ -80,6 +80,16 @@ defmodule Dissensus.Normalizer do
     do: Map.drop(map, Map.get(@dropped_fields, method, []))
 
   defp drop_fields(other, _method), do: other
+
+  # engine_newPayload*: the consensus-relevant verdict is `status` (+ which block
+  # is the latest valid one). `validationError` is a free-form per-client string
+  # — noise — so it's dropped. A status disagreement on the same payload is a
+  # chain-split bug.
+  defp normalize_ok("engine_newPayload" <> _, result) when is_map(result) do
+    %{"status" => result["status"], "latestValidHash" => canonicalize(result["latestValidHash"])}
+  end
+
+  defp normalize_ok(method, result), do: result |> drop_fields(method) |> canonicalize()
 
   # --- value canonicalization -------------------------------------------------
 

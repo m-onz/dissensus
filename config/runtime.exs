@@ -31,3 +31,32 @@ config :dissensus, clients: clients
 # default is 3151908; override with DISSENSUS_CHAIN_ID if you change it.
 config :dissensus,
   chain_id: System.get_env("DISSENSUS_CHAIN_ID", "3151908") |> String.to_integer()
+
+# Engine API (authrpc) endpoints — same client names as :clients but the engine
+# ports — plus the shared JWT secret. Populated by `scripts/ports.sh`:
+#   export DISSENSUS_ENGINE_CLIENTS="geth=http://127.0.0.1:32795,reth=http://127.0.0.1:32800"
+#   export DISSENSUS_JWT_SECRET="0xdc49...bca1b"
+engine_clients =
+  case System.get_env("DISSENSUS_ENGINE_CLIENTS") do
+    nil ->
+      []
+
+    csv ->
+      csv
+      |> String.split(",", trim: true)
+      |> Enum.map(fn pair ->
+        [name, url] = String.split(pair, "=", parts: 2)
+        atom = name |> String.trim() |> String.to_atom()
+        %{name: atom, el_type: atom, rpc_url: String.trim(url)}
+      end)
+  end
+
+config :dissensus, engine_clients: engine_clients
+
+jwt_secret =
+  case System.get_env("DISSENSUS_JWT_SECRET") do
+    nil -> nil
+    hex -> hex |> String.replace_prefix("0x", "") |> Base.decode16!(case: :mixed)
+  end
+
+config :dissensus, jwt_secret: jwt_secret
