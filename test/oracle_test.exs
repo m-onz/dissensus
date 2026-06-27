@@ -1,6 +1,8 @@
 defmodule Dissensus.OracleTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Dissensus.{Oracle, Client}
 
   defp clients(names), do: Enum.map(names, &%Client{name: &1, el_type: &1, rpc_url: "http://x"})
@@ -102,6 +104,52 @@ defmodule Dissensus.OracleTest do
     assert r.divergent?
     assert r.suspects == [:err]
     assert r.normalized[:err] == {:no_response, {:http, 500}}
+  end
+
+  test "an rpc_fun that crashes on an input is excluded, not a divergence" do
+    # A raised rpc_fun is a harness/transport fault, not a client verdict — it
+    # must not be manufactured into a {:no_response, :timeout} DoS divergence.
+    fun = fn c, _m, _p, _o ->
+      if c.name == :boom, do: raise("kaboom"), else: {:ok, "0x1"}
+    end
+
+    # The crashing task logs an expected error report; capture it to keep output clean.
+    {r, _log} =
+      with_log(fn ->
+        Oracle.compare("eth_call", [], clients: clients([:a, :b, :boom]), rpc_fun: fun)
+      end)
+
+    refute r.divergent?
+    assert r.excluded == [:boom]
+    assert Enum.sort(r.participated) == [:a, :b]
+    refute Map.has_key?(r.normalized, :boom)
+  end
+
+  test "a genuine task timeout (slow input) still counts as a DoS divergence" do
+    # Distinct from a crash: the task is killed by the batch deadline while peers
+    # answer — that IS a participating no-response outcome.
+    fun = fn c, _m, _p, _o ->
+      if c.name == :slow, do: Process.sleep(:infinity), else: {:ok, "0x1"}
+    end
+
+    r = Oracle.compare("eth_call", [], clients: clients([:a, :b, :slow]), rpc_fun: fun, timeout: 1_000)
+    assert r.divergent?
+    assert r.suspects == [:slow]
+    assert r.normalized[:slow] == {:no_response, :timeout}
+  end
+
+  test "too-small caller timeout is floored, not passed through as a non-positive rpc timeout" do
+    # Regression: timeout: 100 would otherwise yield a per-client timeout of -400.
+    parent = self()
+
+    fun = fn _c, _m, _p, opts ->
+      send(parent, {:rpc_timeout, Keyword.get(opts, :timeout)})
+      {:ok, "0x1"}
+    end
+
+    Oracle.compare("eth_call", [], clients: clients([:a]), rpc_fun: fun, timeout: 100)
+    assert_receive {:rpc_timeout, t}
+    assert t > 0
   end
 
   test "all clients timing out together is agreement, not divergence" do

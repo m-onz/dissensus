@@ -69,7 +69,11 @@ defmodule Dissensus.Oracle do
   @spec compare(String.t(), list(), keyword()) :: t()
   def compare(method, params, opts \\ []) do
     clients = Keyword.get(opts, :clients, Client.all())
-    timeout = Keyword.get(opts, :timeout, 6_000)
+    # Floor the batch timeout so the per-client RPC timeout (batch - 500) stays
+    # comfortably positive; a too-small caller value would otherwise make the
+    # inner timeout zero/negative and produce bogus transport behavior.
+    timeout = opts |> Keyword.get(:timeout, 6_000) |> max(1_000)
+    rpc_timeout = timeout - 500
     mode = Keyword.get(opts, :mode, :semantic)
     rpc_fun = Keyword.get(opts, :rpc_fun, &RPC.call/4)
 
@@ -80,7 +84,7 @@ defmodule Dissensus.Oracle do
       |> Task.async_stream(
         fn c ->
           t0 = System.monotonic_time(:millisecond)
-          resp = rpc_fun.(c, method, params, timeout: timeout - 500)
+          resp = rpc_fun.(c, method, params, timeout: rpc_timeout)
           {resp, System.monotonic_time(:millisecond) - t0}
         end,
         timeout: timeout,
@@ -90,8 +94,12 @@ defmodule Dissensus.Oracle do
       |> Enum.zip(clients)
       |> Enum.map(fn
         {{:ok, {resp, ms}}, c} -> {c.name, resp, ms}
-        # Killed by the batch timeout: input-induced hang, attributed to this client.
-        {{:exit, _reason}, c} -> {c.name, {:no_response, :killed}, timeout}
+        # Killed by the batch timeout: the node was up (its peers answered) but
+        # this input hung it past the deadline — an input-induced DoS outcome.
+        {{:exit, :timeout}, c} -> {c.name, {:no_response, :killed}, timeout}
+        # The task itself crashed (rpc_fun raised — a harness/transport fault, not
+        # a client verdict). Don't manufacture a divergence from our own bug.
+        {{:exit, reason}, c} -> {c.name, {:harness_error, reason}, timeout}
       end)
 
     classified = Enum.map(results, fn {name, resp, ms} -> {name, classify(resp, method, mode), ms} end)
@@ -121,6 +129,10 @@ defmodule Dissensus.Oracle do
 
   # Node up but this input hung it -> participating DoS outcome.
   defp classify({:no_response, :killed}, _method, _mode), do: {:participate, {:no_response, :timeout}}
+
+  # Our own task crashed on this input (rpc_fun raised — not a client verdict).
+  # Exclude it like a non-participating node rather than inventing a divergence.
+  defp classify({:harness_error, _reason}, _method, _mode), do: :down
 
   defp classify({:transport_error, %{reason: :timeout}}, _method, _mode),
     do: {:participate, {:no_response, :timeout}}

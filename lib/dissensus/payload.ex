@@ -138,10 +138,33 @@ defmodule Dissensus.Payload do
   block-hash/field-integrity checks (every client should reject; the question is
   whether they agree on the verdict).
   """
-  @spec mutate(list()) :: {list(), String.t()}
+  @spec mutate(list()) :: {list(), String.t() | nil}
   def mutate([payload | rest]) do
-    field = Enum.random(@mutable_hashes ++ @mutable_nums)
-    {[Map.update!(payload, field, &corrupt(field, &1)) | rest], field}
+    {field, mutated} =
+      (@mutable_hashes ++ @mutable_nums)
+      |> Enum.shuffle()
+      |> Enum.filter(&Map.has_key?(payload, &1))
+      |> effective_corruption(payload)
+
+    {[mutated | rest], field}
+  end
+
+  # Try the present fields in random order until one actually changes the payload,
+  # so a mutation is never a silent no-op (a field whose value isn't a corruptible
+  # hex/number would otherwise leave the payload — and thus the verdict —
+  # identical to the VALID baseline). Only fields the payload actually has are
+  # considered, so `mutate/1` is safe on hand-built/fork-specific payloads that
+  # omit e.g. the blob-gas fields; if none of them are present, `{nil, payload}`.
+  defp effective_corruption([], payload), do: {nil, payload}
+
+  defp effective_corruption([field | tail], payload) do
+    mutated = Map.update!(payload, field, &corrupt(field, &1))
+
+    cond do
+      mutated != payload -> {field, mutated}
+      tail == [] -> {field, mutated}
+      true -> effective_corruption(tail, payload)
+    end
   end
 
   # --- corruption -------------------------------------------------------------

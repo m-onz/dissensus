@@ -95,7 +95,7 @@ defmodule Dissensus.ChainMonitor do
 
   defp head_number(client) do
     case RPC.call(client, "eth_blockNumber", [], timeout: 2_000) do
-      {:ok, "0x" <> _ = hex} -> hex |> String.replace_prefix("0x", "") |> String.to_integer(16)
+      {:ok, "0x" <> rest} -> String.to_integer(rest, 16)
       _ -> nil
     end
   end

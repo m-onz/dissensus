@@ -24,7 +24,8 @@ devnet — the same harness the Ethereum Foundation uses to test network upgrade
 
 ```
 Dissensus.Application          ─ OTP supervision tree
-├── Dissensus.Corpus           ─ DETS-backed store of divergence-triggering inputs (replay bank)
+├── Dissensus.Corpus           ─ DETS replay bank, one representative input per behavioral class
+│   └── Dissensus.Fingerprint  ─ behavioral class id (dedup a bug by its shape, not its input)
 ├── Dissensus.Fleet            ─ DynamicSupervisor for the long-running fuzz fleet
 │   └── Dissensus.Worker (×N)  ─ pick input → compare → minimize → record → enqueue mutants
 ├── Dissensus.ChainMonitor     ─ watches block hash/state-root agreement by height (chain-split detector)
@@ -38,7 +39,7 @@ Dissensus.Application          ─ OTP supervision tree
 ├── Dissensus.Minimizer        ─ shrink a divergence to its minimal trigger (delta-debugging)
 ├── Dissensus.Tx / Account     ─ tx signing: EIP-1559, blob (4844), malleable-signature (keccak/secp256k1/RLP)
 ├── Dissensus.RPC              ─ JSON-RPC 2.0 client, 3-way tagged outcomes
-├── Dissensus.Findings         ─ persist divergences as JSON for human triage
+├── Dissensus.Findings         ─ persist each divergence as a self-contained reproducible bundle
 ├── Dissensus.Replay           ─ regression-replay the corpus + export native-fuzzer seeds
 └── Dissensus.Client           ─ config-driven client registry
 ```
@@ -186,9 +187,19 @@ Dissensus.replay()       # re-run the corpus vs current clients (regression chec
 Dissensus.export_seeds() # dump corpus as native-fuzzer seeds under data/seeds/
 ```
 
-Divergences are written to `data/findings/*.json` (request, the per-group split
-with majority/suspects, and raw per-client responses) and the triggering input is
-banked in `data/corpus.dets` for deterministic replay after a client upgrade.
+Each divergence is written to `data/findings/<stamp>-<method>-<id>/` as a
+self-contained **bundle** — `README.md` (triage summary), `case.json` (the
+replayable request), `divergence.json` (the per-group split with
+majority/suspects and the behavioral fingerprint), `responses.json` (raw
+per-client), `clients.json`, `metadata.json` (versions + chain id), and a
+runnable `replay.exs`. That directory is what you attach to a bounty report.
+
+The triggering input is banked in `data/corpus.dets`, keyed by a **behavioral
+fingerprint** (`Dissensus.Fingerprint`) rather than `{method, params}`: a bug
+discovered by a thousand mutated inputs occupies one corpus slot, and the worker
+only writes a full bundle the first time it sees a class. `Dissensus.stats()`
+reports `finds` (total divergences) vs. `classes` (distinct new classes) so you
+can tell a new bug from another instance of a known one.
 
 After upgrading a client, regression-check from the CLI:
 

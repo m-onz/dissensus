@@ -16,10 +16,15 @@ defmodule Dissensus.Fleet do
 
   @doc """
   Start `n` workers. Per-worker opts (`:strategy`, `:mode`, `:interval`) are
-  forwarded; each worker also gets a sequential `:id`.
+  forwarded; each worker also gets a sequential `:id`. `n <= 0` starts none and
+  returns `[]` (rather than `1..n` counting *down* and starting one worker).
   """
-  @spec start_workers(pos_integer(), keyword()) :: [DynamicSupervisor.on_start_child()]
-  def start_workers(n, opts \\ []) do
+  @spec start_workers(integer(), keyword()) :: [DynamicSupervisor.on_start_child()]
+  def start_workers(n, opts \\ [])
+
+  def start_workers(n, _opts) when is_integer(n) and n <= 0, do: []
+
+  def start_workers(n, opts) when is_integer(n) do
     for i <- 1..n do
       DynamicSupervisor.start_child(__MODULE__, {Worker, Keyword.put(opts, :id, i)})
     end

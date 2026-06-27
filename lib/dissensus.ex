@@ -142,7 +142,7 @@ defmodule Dissensus do
   @doc "Export the corpus as native-fuzzer seed files under data/seeds/."
   def export_seeds(opts \\ []), do: Replay.export_seeds(opts)
 
-  @doc "Paths of recorded finding files."
+  @doc "Paths of recorded finding bundles (one directory per divergence)."
   def findings do
     dir = Path.join(Application.get_env(:dissensus, :data_dir, "data"), "findings")
 

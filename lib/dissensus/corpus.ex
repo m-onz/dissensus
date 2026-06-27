@@ -1,11 +1,17 @@
 defmodule Dissensus.Corpus do
   @moduledoc """
-  Persistent store of *interesting* inputs — the test cases that triggered a
-  divergence. Backed by DETS (on-disk Erlang term storage, no external service),
-  keyed by `{method, params}` so re-discovering the same case is a no-op.
+  Persistent store of *interesting* inputs — one representative test case per
+  divergence **class**. Backed by DETS (on-disk Erlang term storage, no external
+  service).
 
-  This is the seed bank: a found divergence is saved here so you can replay it
-  deterministically after a client upgrade to check whether the bug survived.
+  Keyed by the behavioral `Dissensus.Fingerprint`, not `{method, params}`: a bug
+  found by a thousand mutated inputs should occupy one corpus slot, not a
+  thousand. Each entry counts how many inputs hit its class (`hits`), so a run can
+  report new classes vs. repeats. `add/2` returns `:new` the first time a class is
+  seen and `:known` thereafter.
+
+  This is the seed bank: a representative is replayed deterministically after a
+  client upgrade to check whether the bug class survived.
   """
 
   use GenServer
@@ -16,23 +22,36 @@ defmodule Dissensus.Corpus do
   @name __MODULE__
   @table :dissensus_corpus
 
+  @type entry :: %{case: TestCase.t(), fingerprint: integer(), hits: non_neg_integer()}
+
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: @name)
 
-  @doc "Add a test case (or its `{method, params}`). Returns the corpus key."
-  @spec add(TestCase.t()) :: {String.t(), list()}
-  def add(%TestCase{} = tc), do: GenServer.call(@name, {:add, tc})
+  @doc """
+  Record `tc` under its behavioral `fingerprint`. Returns `:new` if this is the
+  first input of the class (and `tc` becomes its representative), `:known` if the
+  class was already banked (the existing representative is kept; the hit counted).
+  """
+  @spec add(TestCase.t(), integer()) :: :new | :known
+  def add(%TestCase{} = tc, fingerprint) when is_integer(fingerprint),
+    do: GenServer.call(@name, {:add, tc, fingerprint})
 
-  @doc "Is this `{method, params}` key already in the corpus?"
-  def member?({_method, _params} = key), do: GenServer.call(@name, {:member?, key})
+  @doc "Is this behavioral `fingerprint` already banked?"
+  @spec member?(integer()) :: boolean()
+  def member?(fingerprint) when is_integer(fingerprint),
+    do: GenServer.call(@name, {:member?, fingerprint})
 
-  @doc "All stored test cases."
+  @doc "All stored representative test cases (one per class)."
   @spec all() :: [TestCase.t()]
   def all, do: GenServer.call(@name, :all)
 
-  @doc "Number of stored cases."
+  @doc "All stored entries, with fingerprint and hit count."
+  @spec entries() :: [entry()]
+  def entries, do: GenServer.call(@name, :entries)
+
+  @doc "Number of stored classes."
   def count, do: GenServer.call(@name, :count)
 
-  @doc "A random stored case, or nil if the corpus is empty."
+  @doc "A random stored representative case, or nil if the corpus is empty."
   @spec random() :: TestCase.t() | nil
   def random, do: GenServer.call(@name, :random)
 
@@ -49,28 +68,52 @@ defmodule Dissensus.Corpus do
   end
 
   @impl true
-  def handle_call({:add, %TestCase{method: m, params: p} = tc}, _from, %{table: t} = s) do
-    key = {m, p}
-    :dets.insert(t, {key, tc})
-    {:reply, key, s}
+  def handle_call({:add, %TestCase{} = tc, fp}, _from, %{table: t} = s) do
+    reply =
+      case :dets.lookup(t, fp) do
+        [{^fp, entry}] ->
+          :dets.insert(t, {fp, %{entry | hits: entry.hits + 1}})
+          :known
+
+        [] ->
+          :dets.insert(t, {fp, %{case: tc, fingerprint: fp, hits: 1}})
+          :new
+      end
+
+    {:reply, reply, s}
   end
 
-  def handle_call({:member?, key}, _from, %{table: t} = s),
-    do: {:reply, :dets.member(t, key), s}
+  def handle_call({:member?, fp}, _from, %{table: t} = s),
+    do: {:reply, :dets.member(t, fp), s}
 
-  def handle_call(:all, _from, %{table: t} = s) do
-    all = :dets.foldl(fn {_k, tc}, acc -> [tc | acc] end, [], t)
-    {:reply, all, s}
-  end
+  def handle_call(:all, _from, %{table: t} = s),
+    do: {:reply, Enum.map(entries(t), & &1.case), s}
+
+  def handle_call(:entries, _from, %{table: t} = s),
+    do: {:reply, entries(t), s}
 
   def handle_call(:count, _from, %{table: t} = s),
     do: {:reply, :dets.info(t, :size), s}
 
   def handle_call(:random, _from, %{table: t} = s) do
-    case :dets.foldl(fn {_k, tc}, acc -> [tc | acc] end, [], t) do
+    case entries(t) do
       [] -> {:reply, nil, s}
-      all -> {:reply, Enum.random(all), s}
+      es -> {:reply, Enum.random(es).case, s}
     end
+  end
+
+  # Fold the table into entry maps, tolerating any legacy `{key, %TestCase{}}`
+  # rows from the old `{method, params}`-keyed schema.
+  defp entries(t) do
+    :dets.foldl(
+      fn
+        {fp, %{case: _} = entry}, acc -> [Map.put_new(entry, :fingerprint, fp) | acc]
+        {_k, %TestCase{} = tc}, acc -> [%{case: tc, fingerprint: nil, hits: 1} | acc]
+        _, acc -> acc
+      end,
+      [],
+      t
+    )
   end
 
   @impl true

@@ -17,7 +17,7 @@ defmodule Dissensus.Worker do
   use GenServer
   require Logger
 
-  alias Dissensus.{Generator, Oracle, Findings, Corpus, Mutator, Minimizer}
+  alias Dissensus.{Generator, Oracle, Findings, Corpus, Mutator, Minimizer, Fingerprint}
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -38,6 +38,7 @@ defmodule Dissensus.Worker do
       queue: [],
       runs: 0,
       finds: 0,
+      classes: 0,
       errors: 0
     }
 
@@ -62,7 +63,7 @@ defmodule Dissensus.Worker do
 
   @impl true
   def handle_call(:stats, _from, state) do
-    stats = state |> Map.take([:id, :strategy, :runs, :finds, :errors]) |> Map.put(:queued, length(state.queue))
+    stats = state |> Map.take([:id, :strategy, :runs, :finds, :classes, :errors]) |> Map.put(:queued, length(state.queue))
     {:reply, stats, state}
   end
 
@@ -78,16 +79,57 @@ defmodule Dissensus.Worker do
   end
 
   defp record_find(tc, result, state) do
-    tc = maybe_minimize(tc, state)
-    # Re-run on the (possibly minimized) input so the recorded finding matches it.
-    result = if tc.strategy == :minimized, do: Oracle.compare(tc.method, tc.params, mode: state.mode), else: result
+    # Skip the expensive work (minimize, bundle, neighbourhood explore) for a
+    # class we've already banked — this is the noise-reduction the fingerprint
+    # buys. A small race between workers can double-bundle a class; harmless.
+    fp = Fingerprint.fingerprint(result)
 
-    Findings.record(result, tc)
-    Corpus.add(tc)
+    if Corpus.member?(fp) do
+      Corpus.add(tc, fp)
+      %{state | finds: state.finds + 1, runs: state.runs + 1}
+    else
+      record_novel(tc, result, state)
+    end
+  end
+
+  defp record_novel(tc, result, state) do
+    minimized = maybe_minimize(tc, state)
+
+    # Re-run on the minimized input so the recorded finding matches it. The re-run
+    # can flip non-divergent on a transient (head race, a hang clearing) — if it
+    # does, fall back to the original (known-divergent) finding rather than
+    # writing a single-group "finding" to disk.
+    {tc, result} =
+      if minimized.strategy == :minimized do
+        rerun = Oracle.compare(minimized.method, minimized.params, mode: state.mode)
+        pick_recorded({tc, result}, {minimized, rerun}, divergent?(rerun))
+      else
+        {tc, result}
+      end
+
+    fp = Fingerprint.fingerprint(result)
+    novelty = Corpus.add(tc, fp)
+    Findings.record(result, tc, fingerprint: fp, novel: novelty == :new)
 
     mutants = if state.mutate, do: Mutator.mutate(tc, state.fanout), else: []
-    %{state | queue: state.queue ++ mutants, finds: state.finds + 1, runs: state.runs + 1}
+
+    %{
+      state
+      | queue: state.queue ++ mutants,
+        finds: state.finds + 1,
+        classes: state.classes + (if novelty == :new, do: 1, else: 0),
+        runs: state.runs + 1
+    }
   end
+
+  # Choose what to record after minimization. The minimized re-run can flip
+  # non-divergent on a transient (head race, a hang clearing); keep it only when
+  # it still diverges, otherwise fall back to the original (known-divergent)
+  # finding so we never write a single-group "finding" to disk. Pure, so the
+  # fallback rule is unit-tested without a devnet.
+  @doc false
+  def pick_recorded(_original, minimized, true), do: minimized
+  def pick_recorded(original, _minimized, false), do: original
 
   # --- input selection --------------------------------------------------------
 
